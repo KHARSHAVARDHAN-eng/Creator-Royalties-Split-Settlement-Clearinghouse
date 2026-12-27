@@ -1,0 +1,101 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/config"
+	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/db"
+	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/httpserver"
+)
+
+func main() {
+	cfg, err := config.Load()
+	if err != nil {
+		slog.Error("failed to load configuration", slog.String("error", err.Error()))
+		os.Exit(1)
+	}
+
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level: cfg.LogLevel,
+	})).With(
+		slog.String("service", cfg.AppName),
+		slog.String("env", cfg.AppEnv),
+	)
+	slog.SetDefault(logger)
+
+	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelStartup()
+
+	pgPool, err := db.NewPostgresPool(startupCtx, cfg)
+	if err != nil {
+		logger.Error("failed to connect to postgres", slog.String("error", err.Error()))
+		os.Exit(1)
+	}
+	defer pgPool.Close()
+
+	redisClient, err := db.NewRedisClient(startupCtx, cfg)
+	if err != nil {
+		logger.Error("failed to connect to redis", slog.String("error", err.Error()))
+		os.Exit(1)
+	}
+	defer func() {
+		if closeErr := redisClient.Close(); closeErr != nil {
+			logger.Warn("redis close error", slog.String("error", closeErr.Error()))
+		}
+	}()
+
+	apiServer := httpserver.New(httpserver.Options{
+		ServiceName:   cfg.AppName,
+		HealthTimeout: cfg.HealthCheckTimeout,
+		Logger:        logger,
+		Postgres:      db.NewPostgresHealthChecker(pgPool),
+		Redis:         db.NewRedisHealthChecker(redisClient),
+	})
+
+	httpSrv := &http.Server{
+		Addr:              cfg.HTTPAddr,
+		Handler:           apiServer.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		logger.Info("http server listening", slog.String("addr", cfg.HTTPAddr))
+		if serveErr := httpSrv.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- serveErr
+		}
+		close(errCh)
+	}()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	select {
+	case sig := <-sigCh:
+		logger.Info("shutdown signal received", slog.String("signal", sig.String()))
+	case serveErr := <-errCh:
+		if serveErr != nil {
+			logger.Error("http server terminated unexpectedly", slog.String("error", serveErr.Error()))
+			os.Exit(1)
+		}
+	}
+
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	defer cancelShutdown()
+
+	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+		logger.Error("graceful shutdown failed", slog.String("error", err.Error()))
+		os.Exit(1)
+	}
+	logger.Info("server stopped cleanly")
+}

@@ -1,0 +1,135 @@
+package httpserver
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"log/slog"
+	"net/http"
+	"runtime/debug"
+	"time"
+)
+
+type ctxKey string
+
+const requestIDKey ctxKey = "request_id"
+
+// Options configures the HTTP server router and health probes.
+type Options struct {
+	ServiceName   string
+	HealthTimeout time.Duration
+	Logger        *slog.Logger
+	Postgres      DependencyChecker
+	Redis         DependencyChecker
+}
+
+// Server wraps the REST API router and middleware stack.
+type Server struct {
+	mux           *http.ServeMux
+	handler       http.Handler
+	logger        *slog.Logger
+	serviceName   string
+	healthTimeout time.Duration
+	postgres      DependencyChecker
+	redis         DependencyChecker
+}
+
+// New constructs a configured HTTP Server with registered routes and middleware.
+func New(opts Options) *Server {
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
+	if opts.ServiceName == "" {
+		opts.ServiceName = "royalties-clearinghouse"
+	}
+	if opts.HealthTimeout <= 0 {
+		opts.HealthTimeout = 2 * time.Second
+	}
+
+	s := &Server{
+		mux:           http.NewServeMux(),
+		logger:        opts.Logger,
+		serviceName:   opts.ServiceName,
+		healthTimeout: opts.HealthTimeout,
+		postgres:      opts.Postgres,
+		redis:         opts.Redis,
+	}
+
+	s.registerRoutes()
+	s.handler = s.recoveryMiddleware(s.requestIDMiddleware(s.loggingMiddleware(s.mux)))
+	return s
+}
+
+// Handler returns the root http.Handler with middleware attached.
+func (s *Server) Handler() http.Handler {
+	return s.handler
+}
+
+func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+}
+
+func (s *Server) requestIDMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqID := r.Header.Get("X-Request-Id")
+		if reqID == "" {
+			reqID = generateRequestID()
+		}
+		w.Header().Set("X-Request-Id", reqID)
+		ctx := context.WithValue(r.Context(), requestIDKey, reqID)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rw := &statusRecorder{ResponseWriter: w, statusCode: http.StatusOK}
+		next.ServeHTTP(rw, r)
+
+		reqID, _ := r.Context().Value(requestIDKey).(string)
+		s.logger.Info("http_request",
+			slog.String("request_id", reqID),
+			slog.String("method", r.Method),
+			slog.String("path", r.URL.Path),
+			slog.Int("status", rw.statusCode),
+			slog.Duration("duration", time.Since(start)),
+		)
+	})
+}
+
+func (s *Server) recoveryMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				s.logger.Error("http_panic_recovered",
+					slog.Any("panic", rec),
+					slog.String("path", r.URL.Path),
+					slog.String("stack", string(debug.Stack())),
+				)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{
+					"error": "internal server error",
+				})
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	statusCode int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.statusCode = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func generateRequestID() string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "req-fallback"
+	}
+	return hex.EncodeToString(b[:])
+}
