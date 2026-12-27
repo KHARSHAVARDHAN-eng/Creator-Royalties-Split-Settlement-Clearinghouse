@@ -33,9 +33,11 @@ type Config struct {
 	OutboxPollInterval  time.Duration
 	OutboxLeaseDuration time.Duration
 	OutboxBatchSize     int
-	PayoutPollInterval  time.Duration
-	PayoutLeaseDuration time.Duration
-	PayoutBatchSize     int
+	PayoutPollInterval     time.Duration
+	PayoutLeaseDuration    time.Duration
+	PayoutBatchSize        int
+	ReconciliationInterval time.Duration
+	ReconciliationLookback time.Duration
 }
 
 // Load reads configuration from environment variables with safe development defaults.
@@ -59,9 +61,11 @@ func Load() (Config, error) {
 		OutboxPollInterval:  500 * time.Millisecond,
 		OutboxLeaseDuration: 30 * time.Second,
 		OutboxBatchSize:     25,
-		PayoutPollInterval:  1 * time.Second,
-		PayoutLeaseDuration: 30 * time.Second,
-		PayoutBatchSize:     10,
+		PayoutPollInterval:     1 * time.Second,
+		PayoutLeaseDuration:    30 * time.Second,
+		PayoutBatchSize:        10,
+		ReconciliationInterval: 5 * time.Minute,
+		ReconciliationLookback: 24 * time.Hour,
 	}
 
 	var err error
@@ -110,6 +114,12 @@ func Load() (Config, error) {
 	if cfg.PayoutBatchSize, err = parseIntEnv("PAYOUT_BATCH_SIZE", cfg.PayoutBatchSize); err != nil {
 		return Config{}, err
 	}
+	if cfg.ReconciliationInterval, err = parseDurationEnv("RECONCILIATION_INTERVAL", cfg.ReconciliationInterval); err != nil {
+		return Config{}, err
+	}
+	if cfg.ReconciliationLookback, err = parseDurationEnv("RECONCILIATION_LOOKBACK", cfg.ReconciliationLookback); err != nil {
+		return Config{}, err
+	}
 
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -151,6 +161,9 @@ func (c Config) Validate() error {
 	}
 	if c.PayoutPollInterval <= 0 || c.PayoutLeaseDuration <= 0 || c.PayoutBatchSize <= 0 {
 		return fmt.Errorf("payout poll interval, lease duration, and batch size must be > 0")
+	}
+	if c.ReconciliationInterval <= 0 || c.ReconciliationLookback <= 0 {
+		return fmt.Errorf("reconciliation interval and lookback must be > 0")
 	}
 	return nil
 }

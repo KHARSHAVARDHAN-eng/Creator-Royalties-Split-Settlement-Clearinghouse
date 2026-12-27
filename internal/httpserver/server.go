@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"runtime/debug"
 	"time"
+
+	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/observability"
 )
 
 type ctxKey string
@@ -24,26 +26,30 @@ type Options struct {
 	Ingester      EventIngester
 	Reverser      EventReverser
 	Querier       LedgerQuerier
-	Payouts       PayoutManager
-	Settler       PayoutSettler
-	Outbox        OutboxManager
+	Payouts        PayoutManager
+	Settler        PayoutSettler
+	Outbox         OutboxManager
+	Reconciliation ReconciliationManager
+	Metrics        *observability.Metrics
 }
 
 // Server wraps the REST API router and middleware stack.
 type Server struct {
-	mux           *http.ServeMux
-	handler       http.Handler
-	logger        *slog.Logger
-	serviceName   string
-	healthTimeout time.Duration
-	postgres      DependencyChecker
-	redis         DependencyChecker
-	ingester      EventIngester
-	reverser      EventReverser
-	querier       LedgerQuerier
-	payouts       PayoutManager
-	settler       PayoutSettler
-	outbox        OutboxManager
+	mux            *http.ServeMux
+	handler        http.Handler
+	logger         *slog.Logger
+	serviceName    string
+	healthTimeout  time.Duration
+	postgres       DependencyChecker
+	redis          DependencyChecker
+	ingester       EventIngester
+	reverser       EventReverser
+	querier        LedgerQuerier
+	payouts        PayoutManager
+	settler        PayoutSettler
+	outbox         OutboxManager
+	reconciliation ReconciliationManager
+	metrics        *observability.Metrics
 }
 
 // New constructs a configured HTTP Server with registered routes and middleware.
@@ -57,20 +63,25 @@ func New(opts Options) *Server {
 	if opts.HealthTimeout <= 0 {
 		opts.HealthTimeout = 2 * time.Second
 	}
+	if opts.Metrics == nil {
+		opts.Metrics = observability.NewMetrics()
+	}
 
 	s := &Server{
-		mux:           http.NewServeMux(),
-		logger:        opts.Logger,
-		serviceName:   opts.ServiceName,
-		healthTimeout: opts.HealthTimeout,
-		postgres:      opts.Postgres,
-		redis:         opts.Redis,
-		ingester:      opts.Ingester,
-		reverser:      opts.Reverser,
-		querier:       opts.Querier,
-		payouts:       opts.Payouts,
-		settler:       opts.Settler,
-		outbox:        opts.Outbox,
+		mux:            http.NewServeMux(),
+		logger:         opts.Logger,
+		serviceName:    opts.ServiceName,
+		healthTimeout:  opts.HealthTimeout,
+		postgres:       opts.Postgres,
+		redis:          opts.Redis,
+		ingester:       opts.Ingester,
+		reverser:       opts.Reverser,
+		querier:        opts.Querier,
+		payouts:        opts.Payouts,
+		settler:        opts.Settler,
+		outbox:         opts.Outbox,
+		reconciliation: opts.Reconciliation,
+		metrics:        opts.Metrics,
 	}
 
 	s.registerRoutes()
@@ -85,6 +96,7 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
 	s.mux.HandleFunc("POST /v1/events/ingest", s.handleIngestEvent)
 	s.mux.HandleFunc("POST /v1/events/reverse", s.handleReverseEvent)
 	s.mux.HandleFunc("GET /v1/accounts", s.handleListAccounts)
@@ -98,6 +110,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /v1/payouts/batches/{batch_id}/settle", s.handleSettlePayoutBatch)
 	s.mux.HandleFunc("GET /v1/outbox", s.handleListOutboxEvents)
 	s.mux.HandleFunc("POST /v1/outbox/{outbox_id}/requeue", s.handleRequeueOutboxEvent)
+	s.mux.HandleFunc("POST /v1/reconciliation/runs", s.handleRunReconciliation)
+	s.mux.HandleFunc("GET /v1/reconciliation/runs", s.handleListReconciliationRuns)
+	s.mux.HandleFunc("GET /v1/reconciliation/runs/{run_id}", s.handleGetReconciliationRun)
+	s.mux.HandleFunc("GET /v1/reconciliation/alerts", s.handleListReconciliationAlerts)
 }
 
 func (s *Server) requestIDMiddleware(next http.Handler) http.Handler {
@@ -118,13 +134,21 @@ func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 		rw := &statusRecorder{ResponseWriter: w, statusCode: http.StatusOK}
 		next.ServeHTTP(rw, r)
 
+		dur := time.Since(start)
+		route := r.Pattern
+		if route == "" {
+			route = r.URL.Path
+		}
+		s.metrics.RecordHTTPRequest(r.Method, route, rw.statusCode, dur)
+
 		reqID, _ := r.Context().Value(requestIDKey).(string)
 		s.logger.Info("http_request",
 			slog.String("request_id", reqID),
 			slog.String("method", r.Method),
+			slog.String("route", route),
 			slog.String("path", r.URL.Path),
 			slog.Int("status", rw.statusCode),
-			slog.Duration("duration", time.Since(start)),
+			slog.Float64("duration_ms", float64(dur.Microseconds())/1000.0),
 		)
 	})
 }

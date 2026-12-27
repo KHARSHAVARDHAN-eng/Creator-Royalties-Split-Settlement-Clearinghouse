@@ -58,14 +58,17 @@ func TestHashCreateBatchRequestAndSimulatedProviderUnit(t *testing.T) {
 		t.Fatalf("expected identical 64-char hash across item/key ordering: %s vs %s", h1, h2)
 	}
 
-	// SimulatedProvider must be idempotent by BatchID.
+	// SimulatedProvider must be idempotent by BatchID and generate unique ItemRefs even when account UUIDs share an 8-char prefix.
 	prov := payout.NewSimulatedProvider()
 	tr := payout.TransferRequest{
 		BatchID:        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
 		BatchReference: "ref-1",
 		Currency:       "USD",
-		TotalMinor:     500,
-		Items:          []payout.TransferItem{{ItemID: "i1", AccountID: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", AmountMinor: 500, Currency: "USD"}},
+		TotalMinor:     700,
+		Items: []payout.TransferItem{
+			{ItemID: "i1", AccountID: "22222222-2222-4222-8222-222222222205", AmountMinor: 500, Currency: "USD"},
+			{ItemID: "i2", AccountID: "22222222-2222-4222-8222-222222222206", AmountMinor: 200, Currency: "USD"},
+		},
 	}
 	r1, err := prov.ExecuteBatch(context.Background(), tr)
 	if err != nil {
@@ -77,6 +80,9 @@ func TestHashCreateBatchRequestAndSimulatedProviderUnit(t *testing.T) {
 	}
 	if r1.ProviderBatchID != r2.ProviderBatchID || prov.UniqueExecutions() != 1 || prov.TotalCalls() != 2 {
 		t.Fatalf("provider not idempotent: r1=%+v r2=%+v unique=%d total=%d", r1, r2, prov.UniqueExecutions(), prov.TotalCalls())
+	}
+	if r1.ItemRefs["22222222-2222-4222-8222-222222222205"] == r1.ItemRefs["22222222-2222-4222-8222-222222222206"] {
+		t.Fatalf("shared-prefix accounts collided on external_payout_id: %+v", r1.ItemRefs)
 	}
 }
 

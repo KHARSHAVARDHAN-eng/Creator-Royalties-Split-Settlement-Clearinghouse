@@ -15,8 +15,10 @@ import (
 	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/db"
 	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/httpserver"
 	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/ledger"
+	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/observability"
 	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/outbox"
 	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/payout"
+	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/reconciliation"
 )
 
 func main() {
@@ -26,32 +28,29 @@ func main() {
 		os.Exit(1)
 	}
 
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
-		Level: cfg.LogLevel,
-	})).With(
-		slog.String("service", cfg.AppName),
-		slog.String("env", cfg.AppEnv),
-	)
+	logger := observability.NewLogger(cfg.LogLevel, cfg.AppName, cfg.AppEnv, os.Stdout)
 	slog.SetDefault(logger)
+
+	metrics := observability.NewMetrics()
 
 	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelStartup()
 
 	pgPool, err := db.NewPostgresPool(startupCtx, cfg)
 	if err != nil {
-		logger.Error("failed to connect to postgres", slog.String("error", err.Error()))
+		logger.Error("failed to connect to postgres", slog.String("error", observability.SanitizeError(err)))
 		os.Exit(1)
 	}
 	defer pgPool.Close()
 
 	redisClient, err := db.NewRedisClient(startupCtx, cfg)
 	if err != nil {
-		logger.Error("failed to connect to redis", slog.String("error", err.Error()))
+		logger.Error("failed to connect to redis", slog.String("error", observability.SanitizeError(err)))
 		os.Exit(1)
 	}
 	defer func() {
 		if closeErr := redisClient.Close(); closeErr != nil {
-			logger.Warn("redis close error", slog.String("error", closeErr.Error()))
+			logger.Warn("redis close error", slog.String("error", observability.SanitizeError(closeErr)))
 		}
 	}()
 
@@ -63,6 +62,7 @@ func main() {
 			PollInterval:  cfg.OutboxPollInterval,
 			LeaseDuration: cfg.OutboxLeaseDuration,
 			Logger:        logger,
+			Metrics:       metrics,
 		},
 	)
 	payoutService := payout.NewService(pgPool)
@@ -74,21 +74,34 @@ func main() {
 			PollInterval:  cfg.PayoutPollInterval,
 			LeaseDuration: cfg.PayoutLeaseDuration,
 			Logger:        logger,
+			Metrics:       metrics,
+		},
+	)
+	reconRunner := reconciliation.NewRunner(
+		pgPool,
+		reconciliation.NewLedgerMirrorReportProvider(pgPool),
+		reconciliation.RunnerConfig{
+			Interval: cfg.ReconciliationInterval,
+			Lookback: cfg.ReconciliationLookback,
+			Logger:   logger,
+			Metrics:  metrics,
 		},
 	)
 
 	apiServer := httpserver.New(httpserver.Options{
-		ServiceName:   cfg.AppName,
-		HealthTimeout: cfg.HealthCheckTimeout,
-		Logger:        logger,
-		Postgres:      db.NewPostgresHealthChecker(pgPool),
-		Redis:         db.NewRedisHealthChecker(redisClient),
-		Ingester:      ledger.NewIngestService(pgPool),
-		Reverser:      ledger.NewReversalService(pgPool),
-		Querier:       ledger.NewQueryService(pgPool),
-		Payouts:       payoutService,
-		Settler:       payoutWorker,
-		Outbox:        outboxDispatcher,
+		ServiceName:    cfg.AppName,
+		HealthTimeout:  cfg.HealthCheckTimeout,
+		Logger:         logger,
+		Postgres:       db.NewPostgresHealthChecker(pgPool),
+		Redis:          db.NewRedisHealthChecker(redisClient),
+		Ingester:       ledger.NewIngestService(pgPool),
+		Reverser:       ledger.NewReversalService(pgPool),
+		Querier:        ledger.NewQueryService(pgPool),
+		Payouts:        payoutService,
+		Settler:        payoutWorker,
+		Outbox:         outboxDispatcher,
+		Reconciliation: reconRunner,
+		Metrics:        metrics,
 	})
 
 	httpSrv := &http.Server{
@@ -103,7 +116,7 @@ func main() {
 	workerCtx, cancelWorkers := context.WithCancel(context.Background())
 	var workerWG sync.WaitGroup
 	if cfg.WorkersEnabled {
-		workerWG.Add(2)
+		workerWG.Add(3)
 		go func() {
 			defer workerWG.Done()
 			outboxDispatcher.Run(workerCtx)
@@ -111,6 +124,10 @@ func main() {
 		go func() {
 			defer workerWG.Done()
 			payoutWorker.Run(workerCtx)
+		}()
+		go func() {
+			defer workerWG.Done()
+			reconRunner.RunPeriodic(workerCtx)
 		}()
 	}
 

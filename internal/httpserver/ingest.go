@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/ledger"
+	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/observability"
 	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/outbox"
 	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/payout"
 )
@@ -70,9 +71,31 @@ func (s *Server) handleIngestEvent(w http.ResponseWriter, r *http.Request) {
 
 	result, err := s.ingester.Ingest(r.Context(), req)
 	if err != nil {
+		if errors.Is(err, ledger.ErrIdempotencyConflict) || errors.Is(err, ledger.ErrDuplicateExternalEvent) || errors.Is(err, ledger.ErrIdempotencyInProgress) {
+			s.metrics.RecordIngest("conflict", 0)
+		} else {
+			s.metrics.RecordIngest("error", 0)
+		}
 		s.writeDomainError(w, r, "event_ingest_failed", err)
 		return
 	}
+
+	reqID, _ := r.Context().Value(requestIDKey).(string)
+	if result.Replayed {
+		s.metrics.RecordIngest("replayed", 0)
+	} else {
+		s.metrics.RecordIngest("created", result.Response.GrossAmountMinor)
+	}
+	s.logger.Info("royalty_event_ingested",
+		slog.String("request_id", reqID),
+		slog.String("tenant_id", result.Response.TenantID),
+		slog.String("event_id", result.Response.EventID),
+		slog.String("journal_entry_id", result.Response.JournalEntryID),
+		slog.Int64("gross_amount_minor", result.Response.GrossAmountMinor),
+		slog.Int64("rounding_suspense_minor", result.Response.RoundingSuspenseMinor),
+		slog.String("currency", result.Response.Currency),
+		slog.Bool("replayed", result.Replayed),
+	)
 
 	w.Header().Set("Idempotency-Key", idemKey)
 	if result.Replayed {
@@ -120,7 +143,7 @@ func (s *Server) writeDomainError(w http.ResponseWriter, r *http.Request, logEve
 		reqID, _ := r.Context().Value(requestIDKey).(string)
 		s.logger.Error(logEvent,
 			slog.String("request_id", reqID),
-			slog.String("error", err.Error()),
+			slog.String("error", observability.SanitizeError(err)),
 		)
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -69,6 +70,20 @@ func (s *Server) handleCreatePayoutBatch(w http.ResponseWriter, r *http.Request)
 		s.writeDomainError(w, r, "create_payout_batch_failed", err)
 		return
 	}
+
+	reqID, _ := r.Context().Value(requestIDKey).(string)
+	if !res.Replayed {
+		s.metrics.RecordPayoutBatchCreated()
+	}
+	s.logger.Info("payout_batch_created",
+		slog.String("request_id", reqID),
+		slog.String("tenant_id", res.Batch.TenantID),
+		slog.String("batch_id", res.Batch.ID),
+		slog.String("batch_reference", res.Batch.BatchReference),
+		slog.Int64("total_amount_minor", res.Batch.TotalAmountMinor),
+		slog.Int("item_count", res.Batch.ItemCount),
+		slog.Bool("replayed", res.Replayed),
+	)
 
 	w.Header().Set("Idempotency-Key", idemKey)
 	if res.Replayed {

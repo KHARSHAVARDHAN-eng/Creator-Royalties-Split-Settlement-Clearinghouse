@@ -2,7 +2,7 @@ DATABASE_URL ?= postgres://clearinghouse:clearinghouse@localhost:5434/clearingho
 REDIS_ADDR ?= localhost:6379
 HTTP_ADDR ?= :8080
 
-.PHONY: up down reset logs migrate migrate-status seed run build test test-unit test-integration vet
+.PHONY: up down reset logs migrate migrate-status seed run build test test-unit test-integration vet bench
 
 up:
 	docker compose up -d --wait
@@ -41,3 +41,7 @@ test-unit:
 
 test:
 	DATABASE_URL="$(DATABASE_URL)" REDIS_ADDR="$(REDIS_ADDR)" go test -v -race -count=1 ./...
+
+bench:
+	go test -run=^$$ -bench=. -benchmem -count=1 ./internal/ledger
+	DATABASE_URL="$(DATABASE_URL)" REDIS_ADDR="$(REDIS_ADDR)" go run ./cmd/bench

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/ledger"
+	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/observability"
 	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/outbox"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -79,7 +80,7 @@ func (p *SimulatedProvider) ExecuteBatch(_ context.Context, req TransferRequest)
 	p.uniqueExecs.Add(1)
 	itemRefs := make(map[string]string, len(req.Items))
 	for _, it := range req.Items {
-		itemRefs[it.AccountID] = fmt.Sprintf("sim_payout_%s_%s", req.BatchID[:8], it.AccountID[:8])
+		itemRefs[it.AccountID] = fmt.Sprintf("sim_payout_%s_%s", req.BatchID[:8], it.AccountID)
 	}
 	res := TransferResult{
 		ProviderBatchID: fmt.Sprintf("sim_batch_%s", req.BatchID[:8]),
@@ -105,6 +106,7 @@ type WorkerConfig struct {
 	BaseBackoff   time.Duration
 	MaxBackoff    time.Duration
 	Logger        *slog.Logger
+	Metrics       *observability.Metrics
 	Clock         func() time.Time
 }
 
@@ -282,6 +284,7 @@ func (w *Worker) SettleBatchByID(ctx context.Context, tenantID, batchID string) 
 	if err := w.CommitSettlement(ctx, claimed, res); err != nil {
 		return BatchView{}, err
 	}
+	w.cfg.Metrics.RecordPayoutSettled(claimed.TotalAmountMinor)
 	return w.service.GetBatch(ctx, normTenant, normBatch)
 }
 
@@ -299,6 +302,7 @@ func (w *Worker) executeAndFinalize(ctx context.Context, b ClaimedBatch, stats *
 		if err != nil {
 			if errors.Is(err, ErrBatchLeaseLost) {
 				stats.LeaseLost++
+				w.cfg.Metrics.RecordPayoutLeaseLost()
 			} else {
 				stats.Errors++
 			}
@@ -306,8 +310,17 @@ func (w *Worker) executeAndFinalize(ctx context.Context, b ClaimedBatch, stats *
 		}
 		if failedPermanently {
 			stats.Failed++
+			w.cfg.Metrics.RecordPayoutFailed()
+			w.cfg.Logger.Warn("payout_batch_failed",
+				slog.String("batch_id", b.ID),
+				slog.String("tenant_id", b.TenantID),
+				slog.String("batch_reference", b.BatchReference),
+				slog.Int("attempts", b.Attempt),
+				slog.String("error", observability.SanitizeError(provErr)),
+			)
 		} else {
 			stats.Retried++
+			w.cfg.Metrics.RecordPayoutRetried()
 		}
 		return
 	}
@@ -316,14 +329,22 @@ func (w *Worker) executeAndFinalize(ctx context.Context, b ClaimedBatch, stats *
 		switch {
 		case errors.Is(err, ErrBatchLeaseLost):
 			stats.LeaseLost++
+			w.cfg.Metrics.RecordPayoutLeaseLost()
 		case errors.Is(err, ledger.ErrInsufficientBalance):
 			stats.Failed++
+			w.cfg.Metrics.RecordPayoutFailed()
+			w.cfg.Logger.Warn("payout_batch_failed_insufficient_balance",
+				slog.String("batch_id", b.ID),
+				slog.String("tenant_id", b.TenantID),
+				slog.String("error", observability.SanitizeError(err)),
+			)
 		default:
 			stats.Errors++
 		}
 		return
 	}
 	stats.Settled++
+	w.cfg.Metrics.RecordPayoutSettled(b.TotalAmountMinor)
 }
 
 // ClaimBatches atomically claims pending due payout batches and recovers expired leases.
@@ -485,10 +506,7 @@ func (w *Worker) MarkProviderFailure(ctx context.Context, b ClaimedBatch, cause 
 	now := w.cfg.Clock().UTC()
 	errText := "unknown payout provider error"
 	if cause != nil {
-		errText = cause.Error()
-		if len(errText) > 2000 {
-			errText = errText[:2000]
-		}
+		errText = observability.SanitizeError(cause)
 	}
 
 	if b.Attempt >= b.MaxAttempts {

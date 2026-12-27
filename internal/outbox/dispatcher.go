@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/ledger"
+	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/observability"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -89,6 +90,7 @@ type DispatcherConfig struct {
 	BaseBackoff   time.Duration
 	MaxBackoff    time.Duration
 	Logger        *slog.Logger
+	Metrics       *observability.Metrics
 	Clock         func() time.Time
 }
 
@@ -239,16 +241,18 @@ func (d *Dispatcher) ProcessOnce(ctx context.Context) (DispatchStats, error) {
 			if err := d.MarkPublished(ctx, msg.ID); err != nil {
 				if errors.Is(err, ErrLeaseLost) {
 					stats.LeaseLost++
+					d.cfg.Metrics.RecordOutboxLeaseLost()
 				} else {
 					stats.Errors++
 					d.cfg.Logger.Error("outbox_mark_published_failed",
 						slog.String("outbox_id", msg.ID),
-						slog.String("error", err.Error()),
+						slog.String("error", observability.SanitizeError(err)),
 					)
 				}
 				continue
 			}
 			stats.Published++
+			d.cfg.Metrics.RecordOutboxPublished()
 			continue
 		}
 
@@ -256,19 +260,29 @@ func (d *Dispatcher) ProcessOnce(ctx context.Context) (DispatchStats, error) {
 		if err != nil {
 			if errors.Is(err, ErrLeaseLost) {
 				stats.LeaseLost++
+				d.cfg.Metrics.RecordOutboxLeaseLost()
 			} else {
 				stats.Errors++
 				d.cfg.Logger.Error("outbox_mark_failed_error",
 					slog.String("outbox_id", msg.ID),
-					slog.String("error", err.Error()),
+					slog.String("error", observability.SanitizeError(err)),
 				)
 			}
 			continue
 		}
 		if deadLettered {
 			stats.DeadLettered++
+			d.cfg.Metrics.RecordOutboxDeadLettered()
+			d.cfg.Logger.Warn("outbox_event_dead_lettered",
+				slog.String("outbox_id", msg.ID),
+				slog.String("tenant_id", msg.TenantID),
+				slog.String("event_type", msg.EventType),
+				slog.Int("attempts", msg.Attempt),
+				slog.String("error", observability.SanitizeError(pubErr)),
+			)
 		} else {
 			stats.Retried++
+			d.cfg.Metrics.RecordOutboxRetried()
 		}
 	}
 
@@ -374,10 +388,7 @@ func (d *Dispatcher) MarkFailed(ctx context.Context, msg Message, cause error) (
 	now := d.cfg.Clock().UTC()
 	errText := "unknown publish error"
 	if cause != nil {
-		errText = cause.Error()
-		if len(errText) > 2000 {
-			errText = errText[:2000]
-		}
+		errText = observability.SanitizeError(cause)
 	}
 
 	if msg.Attempt >= msg.MaxAttempts {
