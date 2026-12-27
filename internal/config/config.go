@@ -27,24 +27,41 @@ type Config struct {
 	RedisAddr     string
 	RedisPassword string
 	RedisDB       int
+
+	WorkersEnabled      bool
+	OutboxStreamKey     string
+	OutboxPollInterval  time.Duration
+	OutboxLeaseDuration time.Duration
+	OutboxBatchSize     int
+	PayoutPollInterval  time.Duration
+	PayoutLeaseDuration time.Duration
+	PayoutBatchSize     int
 }
 
 // Load reads configuration from environment variables with safe development defaults.
 func Load() (Config, error) {
 	cfg := Config{
-		AppEnv:             envOrDefault("APP_ENV", "development"),
-		AppName:            envOrDefault("APP_NAME", "royalties-clearinghouse"),
-		HTTPAddr:           envOrDefault("HTTP_ADDR", ":8080"),
-		DatabaseURL:        envOrDefault("DATABASE_URL", "postgres://clearinghouse:clearinghouse@localhost:5434/clearinghouse?sslmode=disable"),
-		RedisAddr:          envOrDefault("REDIS_ADDR", "localhost:6379"),
-		RedisPassword:      os.Getenv("REDIS_PASSWORD"),
-		ShutdownTimeout:    10 * time.Second,
-		HealthCheckTimeout: 2 * time.Second,
-		DBMaxConns:         20,
-		DBMinConns:         2,
-		DBMaxConnLifetime:  30 * time.Minute,
-		DBMaxConnIdleTime:  5 * time.Minute,
-		RedisDB:            0,
+		AppEnv:              envOrDefault("APP_ENV", "development"),
+		AppName:             envOrDefault("APP_NAME", "royalties-clearinghouse"),
+		HTTPAddr:            envOrDefault("HTTP_ADDR", ":8080"),
+		DatabaseURL:         envOrDefault("DATABASE_URL", "postgres://clearinghouse:clearinghouse@localhost:5434/clearinghouse?sslmode=disable"),
+		RedisAddr:           envOrDefault("REDIS_ADDR", "localhost:6379"),
+		RedisPassword:       os.Getenv("REDIS_PASSWORD"),
+		ShutdownTimeout:     10 * time.Second,
+		HealthCheckTimeout:  2 * time.Second,
+		DBMaxConns:          20,
+		DBMinConns:          2,
+		DBMaxConnLifetime:   30 * time.Minute,
+		DBMaxConnIdleTime:   5 * time.Minute,
+		RedisDB:             0,
+		WorkersEnabled:      true,
+		OutboxStreamKey:     envOrDefault("OUTBOX_STREAM_KEY", "clearinghouse:outbox:events"),
+		OutboxPollInterval:  500 * time.Millisecond,
+		OutboxLeaseDuration: 30 * time.Second,
+		OutboxBatchSize:     25,
+		PayoutPollInterval:  1 * time.Second,
+		PayoutLeaseDuration: 30 * time.Second,
+		PayoutBatchSize:     10,
 	}
 
 	var err error
@@ -70,6 +87,27 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if cfg.RedisDB, err = parseIntEnv("REDIS_DB", cfg.RedisDB); err != nil {
+		return Config{}, err
+	}
+	if cfg.WorkersEnabled, err = parseBoolEnv("WORKERS_ENABLED", cfg.WorkersEnabled); err != nil {
+		return Config{}, err
+	}
+	if cfg.OutboxPollInterval, err = parseDurationEnv("OUTBOX_POLL_INTERVAL", cfg.OutboxPollInterval); err != nil {
+		return Config{}, err
+	}
+	if cfg.OutboxLeaseDuration, err = parseDurationEnv("OUTBOX_LEASE_DURATION", cfg.OutboxLeaseDuration); err != nil {
+		return Config{}, err
+	}
+	if cfg.OutboxBatchSize, err = parseIntEnv("OUTBOX_BATCH_SIZE", cfg.OutboxBatchSize); err != nil {
+		return Config{}, err
+	}
+	if cfg.PayoutPollInterval, err = parseDurationEnv("PAYOUT_POLL_INTERVAL", cfg.PayoutPollInterval); err != nil {
+		return Config{}, err
+	}
+	if cfg.PayoutLeaseDuration, err = parseDurationEnv("PAYOUT_LEASE_DURATION", cfg.PayoutLeaseDuration); err != nil {
+		return Config{}, err
+	}
+	if cfg.PayoutBatchSize, err = parseIntEnv("PAYOUT_BATCH_SIZE", cfg.PayoutBatchSize); err != nil {
 		return Config{}, err
 	}
 
@@ -104,6 +142,15 @@ func (c Config) Validate() error {
 	}
 	if c.RedisDB < 0 {
 		return fmt.Errorf("REDIS_DB must be >= 0, got %d", c.RedisDB)
+	}
+	if strings.TrimSpace(c.OutboxStreamKey) == "" {
+		return fmt.Errorf("OUTBOX_STREAM_KEY must not be empty")
+	}
+	if c.OutboxPollInterval <= 0 || c.OutboxLeaseDuration <= 0 || c.OutboxBatchSize <= 0 {
+		return fmt.Errorf("outbox poll interval, lease duration, and batch size must be > 0")
+	}
+	if c.PayoutPollInterval <= 0 || c.PayoutLeaseDuration <= 0 || c.PayoutBatchSize <= 0 {
+		return fmt.Errorf("payout poll interval, lease duration, and batch size must be > 0")
 	}
 	return nil
 }
@@ -160,4 +207,16 @@ func parseInt32Env(key string, fallback int32) (int32, error) {
 		return 0, err
 	}
 	return int32(v), nil
+}
+
+func parseBoolEnv(key string, fallback bool) (bool, error) {
+	raw, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return fallback, nil
+	}
+	v, err := strconv.ParseBool(strings.TrimSpace(raw))
+	if err != nil {
+		return false, fmt.Errorf("invalid boolean for %s=%q: %w", key, raw, err)
+	}
+	return v, nil
 }

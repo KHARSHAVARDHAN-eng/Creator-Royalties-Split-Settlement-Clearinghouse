@@ -24,6 +24,9 @@ type Options struct {
 	Ingester      EventIngester
 	Reverser      EventReverser
 	Querier       LedgerQuerier
+	Payouts       PayoutManager
+	Settler       PayoutSettler
+	Outbox        OutboxManager
 }
 
 // Server wraps the REST API router and middleware stack.
@@ -38,6 +41,9 @@ type Server struct {
 	ingester      EventIngester
 	reverser      EventReverser
 	querier       LedgerQuerier
+	payouts       PayoutManager
+	settler       PayoutSettler
+	outbox        OutboxManager
 }
 
 // New constructs a configured HTTP Server with registered routes and middleware.
@@ -62,6 +68,9 @@ func New(opts Options) *Server {
 		ingester:      opts.Ingester,
 		reverser:      opts.Reverser,
 		querier:       opts.Querier,
+		payouts:       opts.Payouts,
+		settler:       opts.Settler,
+		outbox:        opts.Outbox,
 	}
 
 	s.registerRoutes()
@@ -83,6 +92,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/accounts/{account_id}/statement", s.handleGetAccountStatement)
 	s.mux.HandleFunc("GET /v1/journal-entries", s.handleListJournalEntries)
 	s.mux.HandleFunc("GET /v1/journal-entries/{entry_id}", s.handleGetJournalEntry)
+	s.mux.HandleFunc("POST /v1/payouts/batches", s.handleCreatePayoutBatch)
+	s.mux.HandleFunc("GET /v1/payouts/batches", s.handleListPayoutBatches)
+	s.mux.HandleFunc("GET /v1/payouts/batches/{batch_id}", s.handleGetPayoutBatch)
+	s.mux.HandleFunc("POST /v1/payouts/batches/{batch_id}/settle", s.handleSettlePayoutBatch)
+	s.mux.HandleFunc("GET /v1/outbox", s.handleListOutboxEvents)
+	s.mux.HandleFunc("POST /v1/outbox/{outbox_id}/requeue", s.handleRequeueOutboxEvent)
 }
 
 func (s *Server) requestIDMiddleware(next http.Handler) http.Handler {

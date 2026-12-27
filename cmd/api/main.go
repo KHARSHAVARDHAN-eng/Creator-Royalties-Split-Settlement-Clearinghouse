@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -14,6 +15,8 @@ import (
 	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/db"
 	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/httpserver"
 	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/ledger"
+	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/outbox"
+	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/payout"
 )
 
 func main() {
@@ -52,6 +55,28 @@ func main() {
 		}
 	}()
 
+	outboxDispatcher := outbox.NewDispatcher(
+		pgPool,
+		outbox.NewRedisStreamPublisher(redisClient, cfg.OutboxStreamKey),
+		outbox.DispatcherConfig{
+			BatchSize:     cfg.OutboxBatchSize,
+			PollInterval:  cfg.OutboxPollInterval,
+			LeaseDuration: cfg.OutboxLeaseDuration,
+			Logger:        logger,
+		},
+	)
+	payoutService := payout.NewService(pgPool)
+	payoutWorker := payout.NewWorker(
+		pgPool,
+		payout.NewSimulatedProvider(),
+		payout.WorkerConfig{
+			BatchSize:     cfg.PayoutBatchSize,
+			PollInterval:  cfg.PayoutPollInterval,
+			LeaseDuration: cfg.PayoutLeaseDuration,
+			Logger:        logger,
+		},
+	)
+
 	apiServer := httpserver.New(httpserver.Options{
 		ServiceName:   cfg.AppName,
 		HealthTimeout: cfg.HealthCheckTimeout,
@@ -61,6 +86,9 @@ func main() {
 		Ingester:      ledger.NewIngestService(pgPool),
 		Reverser:      ledger.NewReversalService(pgPool),
 		Querier:       ledger.NewQueryService(pgPool),
+		Payouts:       payoutService,
+		Settler:       payoutWorker,
+		Outbox:        outboxDispatcher,
 	})
 
 	httpSrv := &http.Server{
@@ -70,6 +98,20 @@ func main() {
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       60 * time.Second,
+	}
+
+	workerCtx, cancelWorkers := context.WithCancel(context.Background())
+	var workerWG sync.WaitGroup
+	if cfg.WorkersEnabled {
+		workerWG.Add(2)
+		go func() {
+			defer workerWG.Done()
+			outboxDispatcher.Run(workerCtx)
+		}()
+		go func() {
+			defer workerWG.Done()
+			payoutWorker.Run(workerCtx)
+		}()
 	}
 
 	errCh := make(chan error, 1)
@@ -89,10 +131,14 @@ func main() {
 		logger.Info("shutdown signal received", slog.String("signal", sig.String()))
 	case serveErr := <-errCh:
 		if serveErr != nil {
+			cancelWorkers()
+			workerWG.Wait()
 			logger.Error("http server terminated unexpectedly", slog.String("error", serveErr.Error()))
 			os.Exit(1)
 		}
 	}
+
+	cancelWorkers()
 
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancelShutdown()
@@ -101,5 +147,6 @@ func main() {
 		logger.Error("graceful shutdown failed", slog.String("error", err.Error()))
 		os.Exit(1)
 	}
+	workerWG.Wait()
 	logger.Info("server stopped cleanly")
 }

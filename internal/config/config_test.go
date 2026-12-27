@@ -54,6 +54,14 @@ func TestLoadValidationErrors(t *testing.T) {
 			name: "negative redis db",
 			env:  map[string]string{"REDIS_DB": "-1"},
 		},
+		{
+			name: "invalid workers enabled bool",
+			env:  map[string]string{"WORKERS_ENABLED": "not-a-bool"},
+		},
+		{
+			name: "non-positive outbox batch size",
+			env:  map[string]string{"OUTBOX_BATCH_SIZE": "0"},
+		},
 	}
 
 	for _, tc := range cases {

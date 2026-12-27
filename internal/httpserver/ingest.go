@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/ledger"
+	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/outbox"
+	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/payout"
 )
 
 const maxIngestBodyBytes int64 = 1 << 20 // 1 MiB
@@ -98,10 +100,18 @@ func (s *Server) writeDomainError(w http.ResponseWriter, r *http.Request, logEve
 		writeError(w, http.StatusConflict, "idempotency_in_progress", err.Error())
 	case errors.Is(err, ledger.ErrDuplicateExternalEvent):
 		writeError(w, http.StatusConflict, "duplicate_external_event", err.Error())
+	case errors.Is(err, payout.ErrDuplicateBatchReference):
+		writeError(w, http.StatusConflict, "duplicate_batch_reference", err.Error())
 	case errors.Is(err, ledger.ErrAlreadyReversed):
 		writeError(w, http.StatusUnprocessableEntity, "already_reversed", err.Error())
 	case errors.Is(err, ledger.ErrReversalExceedsRemaining):
 		writeError(w, http.StatusUnprocessableEntity, "reversal_exceeds_remaining", err.Error())
+	case errors.Is(err, payout.ErrNoEligiblePayables):
+		writeError(w, http.StatusUnprocessableEntity, "no_eligible_payables", err.Error())
+	case errors.Is(err, payout.ErrBatchNotSettleable):
+		writeError(w, http.StatusUnprocessableEntity, "batch_not_settleable", err.Error())
+	case errors.Is(err, outbox.ErrNotDeadLetter):
+		writeError(w, http.StatusUnprocessableEntity, "not_dead_letter", err.Error())
 	case errors.Is(err, ledger.ErrInsufficientBalance):
 		writeError(w, http.StatusUnprocessableEntity, "insufficient_balance", err.Error())
 	case errors.Is(err, ledger.ErrBusinessRule):
