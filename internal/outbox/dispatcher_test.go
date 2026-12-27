@@ -522,3 +522,108 @@ func TestOutboxRedisOutageHiccupAndConcurrentSkipLockedWorkers(t *testing.T) {
 		t.Errorf("invalid event payload JSON: %v", err)
 	}
 }
+
+func TestOutboxRecoveryAfterRedisClientKill(t *testing.T) {
+	pool, adminRDB := setupOutboxLiveDeps(t)
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	ctx := context.Background()
+	tenantID := createOutboxTestTenant(t, pool, "redis-kill")
+	streamKey := fmt.Sprintf("test:outbox:rediskill:%d", time.Now().UnixNano())
+	t.Cleanup(func() { _ = adminRDB.Del(context.Background(), streamKey).Err() })
+
+	// Dedicated single-connection Redis client with MaxRetries=0 so CLIENT KILL surfaces
+	// as a genuine TCP EOF/broken pipe on the next write before reconnecting.
+	pubRDB := redis.NewClient(&redis.Options{
+		Addr:         cfg.RedisAddr,
+		Password:     cfg.RedisPassword,
+		DB:           cfg.RedisDB,
+		PoolSize:     1,
+		MinIdleConns: 1,
+		MaxRetries:   0,
+	})
+	t.Cleanup(func() { _ = pubRDB.Close() })
+
+	now := time.Now().UTC().Truncate(time.Second)
+	disp := outbox.NewDispatcher(pool, outbox.NewRedisStreamPublisher(pubRDB, streamKey), outbox.DispatcherConfig{
+		WorkerID:    "worker-redis-kill",
+		TenantID:    tenantID,
+		BaseBackoff: 2 * time.Second,
+		MaxBackoff:  10 * time.Second,
+		Logger:      discardLogger(),
+		Clock:       func() time.Time { return now },
+	})
+
+	// 1. Publish first event to establish and verify the live Redis connection.
+	id1 := insertOutboxRow(t, pool, tenantID, "royalty_split.posted", 5, now)
+	st1, err := disp.ProcessOnce(ctx)
+	if err != nil || st1.Published != 1 {
+		t.Fatalf("initial publish stats=%+v err=%v, want published=1", st1, err)
+	}
+
+	// 2. Capture pubRDB's Redis server client ID and forcefully kill that connection from adminRDB.
+	origClientID, err := pubRDB.ClientID(ctx).Result()
+	if err != nil {
+		t.Fatalf("pubRDB ClientID: %v", err)
+	}
+	killed, err := adminRDB.Do(ctx, "CLIENT", "KILL", "ID", origClientID).Int()
+	if err != nil {
+		t.Fatalf("admin CLIENT KILL ID %d: %v", origClientID, err)
+	}
+	if killed != 1 {
+		t.Fatalf("CLIENT KILL ID %d killed=%d, want 1", origClientID, killed)
+	}
+
+	// 3. Enqueue a second event; dispatcher must either reconnect directly or retry cleanly after backoff.
+	id2 := insertOutboxRow(t, pool, tenantID, "payout_batch.settled", 5, now)
+	st2, err := disp.ProcessOnce(ctx)
+	if err != nil {
+		t.Fatalf("post-kill ProcessOnce returned fatal error: %v", err)
+	}
+	if st2.Published == 0 {
+		if st2.Retried != 1 {
+			t.Fatalf("expected post-kill publish or clean retry, got stats=%+v", st2)
+		}
+		now = now.Add(5 * time.Second)
+		st3, err := disp.ProcessOnce(ctx)
+		if err != nil || st3.Published != 1 {
+			t.Fatalf("recovery cycle after backoff stats=%+v err=%v, want published=1", st3, err)
+		}
+	}
+
+	// 4. Confirm both events are marked published in Postgres and present in the Redis Stream.
+	var status2 string
+	if err := pool.QueryRow(ctx, `SELECT status FROM outbox_events WHERE id = $1`, id2).Scan(&status2); err != nil {
+		t.Fatalf("query second outbox status: %v", err)
+	}
+	if status2 != "published" {
+		t.Fatalf("second outbox event status = %q, want published", status2)
+	}
+
+	entries, err := adminRDB.XRange(ctx, streamKey, "-", "+").Result()
+	if err != nil {
+		t.Fatalf("admin XRange: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("redis stream len = %d, want 2", len(entries))
+	}
+	seen := map[string]bool{}
+	for _, e := range entries {
+		seen[fmt.Sprint(e.Values["outbox_id"])] = true
+	}
+	if !seen[id1] || !seen[id2] {
+		t.Fatalf("stream missing expected outbox IDs: seen=%v want %s and %s", seen, id1, id2)
+	}
+
+	// Verify pubRDB actually re-established a fresh Redis connection after CLIENT KILL.
+	newClientID, err := pubRDB.ClientID(ctx).Result()
+	if err != nil {
+		t.Fatalf("post-recovery ClientID: %v", err)
+	}
+	if newClientID == origClientID {
+		t.Errorf("expected fresh Redis client ID after CLIENT KILL, still got %d", newClientID)
+	}
+}

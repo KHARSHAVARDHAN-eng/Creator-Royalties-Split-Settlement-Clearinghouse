@@ -38,6 +38,10 @@ type Config struct {
 	PayoutBatchSize        int
 	ReconciliationInterval time.Duration
 	ReconciliationLookback time.Duration
+
+	APIKeys        []string
+	RateLimitRPS   float64
+	RateLimitBurst int
 }
 
 // Load reads configuration from environment variables with safe development defaults.
@@ -66,6 +70,9 @@ func Load() (Config, error) {
 		PayoutBatchSize:        10,
 		ReconciliationInterval: 5 * time.Minute,
 		ReconciliationLookback: 24 * time.Hour,
+		APIKeys:                parseCSVEnv("API_KEYS"),
+		RateLimitRPS:           0,
+		RateLimitBurst:         0,
 	}
 
 	var err error
@@ -120,6 +127,12 @@ func Load() (Config, error) {
 	if cfg.ReconciliationLookback, err = parseDurationEnv("RECONCILIATION_LOOKBACK", cfg.ReconciliationLookback); err != nil {
 		return Config{}, err
 	}
+	if cfg.RateLimitRPS, err = parseFloat64Env("RATE_LIMIT_RPS", cfg.RateLimitRPS); err != nil {
+		return Config{}, err
+	}
+	if cfg.RateLimitBurst, err = parseIntEnv("RATE_LIMIT_BURST", cfg.RateLimitBurst); err != nil {
+		return Config{}, err
+	}
 
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -164,6 +177,12 @@ func (c Config) Validate() error {
 	}
 	if c.ReconciliationInterval <= 0 || c.ReconciliationLookback <= 0 {
 		return fmt.Errorf("reconciliation interval and lookback must be > 0")
+	}
+	if c.RateLimitRPS < 0 {
+		return fmt.Errorf("RATE_LIMIT_RPS must be >= 0, got %v", c.RateLimitRPS)
+	}
+	if c.RateLimitBurst < 0 {
+		return fmt.Errorf("RATE_LIMIT_BURST must be >= 0, got %d", c.RateLimitBurst)
 	}
 	return nil
 }
@@ -232,4 +251,31 @@ func parseBoolEnv(key string, fallback bool) (bool, error) {
 		return false, fmt.Errorf("invalid boolean for %s=%q: %w", key, raw, err)
 	}
 	return v, nil
+}
+
+func parseFloat64Env(key string, fallback float64) (float64, error) {
+	raw, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return fallback, nil
+	}
+	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid float for %s=%q: %w", key, raw, err)
+	}
+	return v, nil
+}
+
+func parseCSVEnv(key string) []string {
+	raw, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }

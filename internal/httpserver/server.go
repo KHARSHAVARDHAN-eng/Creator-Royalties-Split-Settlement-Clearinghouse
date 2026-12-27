@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/observability"
@@ -31,6 +32,10 @@ type Options struct {
 	Outbox         OutboxManager
 	Reconciliation ReconciliationManager
 	Metrics        *observability.Metrics
+	APIKeys        []string
+	RateLimitRPS   float64
+	RateLimitBurst int
+	Clock          func() time.Time
 }
 
 // Server wraps the REST API router and middleware stack.
@@ -50,6 +55,8 @@ type Server struct {
 	outbox         OutboxManager
 	reconciliation ReconciliationManager
 	metrics        *observability.Metrics
+	apiKeys        [][]byte
+	limiter        *rateLimiter
 }
 
 // New constructs a configured HTTP Server with registered routes and middleware.
@@ -67,6 +74,14 @@ func New(opts Options) *Server {
 		opts.Metrics = observability.NewMetrics()
 	}
 
+	var keyBytes [][]byte
+	for _, k := range opts.APIKeys {
+		trimmed := strings.TrimSpace(k)
+		if trimmed != "" {
+			keyBytes = append(keyBytes, []byte(trimmed))
+		}
+	}
+
 	s := &Server{
 		mux:            http.NewServeMux(),
 		logger:         opts.Logger,
@@ -82,10 +97,20 @@ func New(opts Options) *Server {
 		outbox:         opts.Outbox,
 		reconciliation: opts.Reconciliation,
 		metrics:        opts.Metrics,
+		apiKeys:        keyBytes,
+		limiter:        newRateLimiter(opts.RateLimitRPS, opts.RateLimitBurst, opts.Clock),
 	}
 
 	s.registerRoutes()
-	s.handler = s.recoveryMiddleware(s.requestIDMiddleware(s.loggingMiddleware(s.mux)))
+	s.handler = s.recoveryMiddleware(
+		s.requestIDMiddleware(
+			s.loggingMiddleware(
+				s.apiKeyAuthMiddleware(
+					s.rateLimitMiddleware(s.mux),
+				),
+			),
+		),
+	)
 	return s
 }
 

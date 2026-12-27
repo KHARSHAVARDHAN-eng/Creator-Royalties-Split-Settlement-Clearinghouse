@@ -67,6 +67,28 @@ func TestCompareSettlementsUnit(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("detects duplicate_ledger_ref and duplicate_external_ref", func(t *testing.T) {
+		dupLedger := []reconciliation.LedgerSettlementItem{
+			{ExternalRef: "ref-dup", AccountCode: "payable:creator:maya", AmountMinor: 100, Currency: "USD"},
+			{ExternalRef: "ref-dup", AccountCode: "payable:producer:kai", AmountMinor: 150, Currency: "USD"},
+		}
+		dupExt := []reconciliation.ExternalSettlementItem{
+			{ExternalRef: "ref-dup", AmountMinor: 100, Currency: "USD"},
+			{ExternalRef: "ref-dup", AmountMinor: 150, Currency: "USD"},
+		}
+		res := reconciliation.CompareSettlements("USD", dupLedger, dupExt)
+		if res.VarianceMinor != 0 {
+			t.Fatalf("variance=%d, want 0", res.VarianceMinor)
+		}
+		types := map[string]int{}
+		for _, d := range res.Discrepancies {
+			types[d.Type]++
+		}
+		if types["duplicate_ledger_ref"] != 1 || types["duplicate_external_ref"] != 1 {
+			t.Fatalf("expected duplicate_ledger_ref & duplicate_external_ref, got %+v", types)
+		}
+	})
 }
 
 type captureAlertSink struct {
@@ -331,5 +353,141 @@ func TestReconciliationMatchedMismatchAlertsAndProviderFailure(t *testing.T) {
 		if err := json.Unmarshal([]byte(line), &obj); err != nil {
 			t.Errorf("invalid JSON log line %q: %v", line, err)
 		}
+	}
+}
+
+func TestReconciliationAuditLedgerIntegrityCriticalDrift(t *testing.T) {
+	pool, _ := setupReconDeps(t)
+	ctx := context.Background()
+
+	var tenantID string
+	slug := fmt.Sprintf("recon-drift-%d", time.Now().UnixNano())
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO tenants (slug, name, default_currency, status)
+		VALUES ($1, 'Recon Drift Tenant', 'USD', 'active')
+		RETURNING id
+	`, slug).Scan(&tenantID); err != nil {
+		t.Fatalf("create tenant: %v", err)
+	}
+	// Mark closed on cleanup so periodic sweeps across active tenants ignore this corrupted fixture.
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `UPDATE tenants SET status = 'closed' WHERE id = $1`, tenantID)
+	})
+
+	mkAcct := func(code, name, acctType, role string, allowNeg bool) string {
+		var id string
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO accounts (tenant_id, code, name, account_type, role, currency, allow_negative)
+			VALUES ($1, $2, $3, $4, $5, 'USD', $6)
+			RETURNING id
+		`, tenantID, code, name, acctType, role, allowNeg).Scan(&id); err != nil {
+			t.Fatalf("create account %s: %v", code, err)
+		}
+		return id
+	}
+	clearingID := mkAcct("clearing:royalty_inflow", "Clearing", "asset", "clearing", true)
+	suspenseID := mkAcct("suspense:rounding", "Suspense", "liability", "suspense_rounding", true)
+	creatorID := mkAcct("payable:creator:maya", "Creator", "liability", "creator", false)
+	producerID := mkAcct("payable:producer:kai", "Producer", "liability", "producer", false)
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO split_rules (tenant_id, code, name, version, currency, source_account_id, suspense_account_id, allocations, is_active)
+		VALUES (
+			$1, 'two_party', '70/30', 1, 'USD', $2, $3,
+			jsonb_build_array(
+				jsonb_build_object('account_id', $4::text, 'role', 'creator',  'bps', 7000, 'priority', 1),
+				jsonb_build_object('account_id', $5::text, 'role', 'producer', 'bps', 3000, 'priority', 2)
+			),
+			TRUE
+		)
+	`, tenantID, clearingID, suspenseID, creatorID, producerID); err != nil {
+		t.Fatalf("create split rule: %v", err)
+	}
+
+	ingestRes, err := ledger.NewIngestService(pool).Ingest(ctx, ledger.IngestRequest{
+		TenantID: tenantID, IdempotencyKey: "drift-ing-1", ExternalEventID: "drift-evt-1",
+		SplitRuleCode: "two_party", GrossAmountMinor: 1000, Currency: "USD",
+	})
+	if err != nil {
+		t.Fatalf("seed ingest: %v", err)
+	}
+
+	periodStart := time.Now().UTC().Add(-1 * time.Hour)
+	periodEnd := time.Now().UTC().Add(1 * time.Hour)
+	runner := reconciliation.NewRunner(pool, reconciliation.NewLedgerMirrorReportProvider(pool), reconciliation.RunnerConfig{
+		Logger: observability.NewLogger(slog.LevelError, "royalties-clearinghouse", "test", &bytes.Buffer{}),
+	})
+
+	// Baseline run must be clean ("matched").
+	cleanRep, err := runner.Run(ctx, reconciliation.RunRequest{
+		TenantID: tenantID, SourceName: "drift_audit_baseline", Currency: "USD",
+		PeriodStart: periodStart, PeriodEnd: periodEnd,
+	})
+	if err != nil || cleanRep.Status != "matched" || cleanRep.MismatchCount != 0 {
+		t.Fatalf("baseline run status=%q mismatches=%d err=%v, want matched/0", cleanRep.Status, cleanRep.MismatchCount, err)
+	}
+
+	// Simulate silent out-of-band DB corruption inside a single transaction using
+	// SET LOCAL session_replication_role = 'replica' (takes zero table locks; bypasses deferred trigger only for this tx).
+	// Injecting an unbalanced +77 credit posting without updating accounts.balance_minor creates
+	// both ledger_zero_sum_drift and account_balance_drift.
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin drift injection tx: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `SET LOCAL session_replication_role = 'replica'`); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("set session_replication_role=replica: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO postings (tenant_id, journal_entry_id, account_id, direction, amount_minor, currency, memo)
+		VALUES ($1, $2, $3, 'credit', 77, 'USD', 'simulated silent DB drift')
+	`, tenantID, ingestRes.Response.JournalEntryID, creatorID); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("inject drifted posting: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit drift injection tx: %v", err)
+	}
+
+	// Reconciliation runner must detect both critical ledger integrity discrepancies and emit an alert.
+	driftRep, err := runner.Run(ctx, reconciliation.RunRequest{
+		TenantID: tenantID, SourceName: "drift_audit_check", Currency: "USD",
+		PeriodStart: periodStart, PeriodEnd: periodEnd,
+	})
+	if err != nil {
+		t.Fatalf("drift Run failed: %v", err)
+	}
+	if driftRep.Status != "mismatch" || driftRep.AlertOutboxEventID == "" {
+		t.Fatalf("drift run status=%q alertOutbox=%q, want mismatch + non-empty alert outbox ID", driftRep.Status, driftRep.AlertOutboxEventID)
+	}
+
+	var sawZeroSum, sawBalanceDrift bool
+	for _, d := range driftRep.Discrepancies {
+		switch d.Type {
+		case "ledger_zero_sum_drift":
+			sawZeroSum = true
+			if d.Severity != "critical" || d.VarianceMinor != -77 {
+				t.Errorf("unexpected ledger_zero_sum_drift: %+v", d)
+			}
+		case "account_balance_drift":
+			sawBalanceDrift = true
+			if d.Severity != "critical" || d.AccountID != creatorID || d.VarianceMinor != -77 {
+				t.Errorf("unexpected account_balance_drift: %+v", d)
+			}
+		}
+	}
+	if !sawZeroSum || !sawBalanceDrift {
+		t.Fatalf("missing expected critical drift discrepancies: zeroSum=%v balanceDrift=%v; got=%+v",
+			sawZeroSum, sawBalanceDrift, driftRep.Discrepancies)
+	}
+
+	// Alert API must classify this run as severity="critical".
+	alerts, err := runner.ListAlerts(ctx, tenantID, 10, 0)
+	if err != nil || alerts.TotalCount != 1 {
+		t.Fatalf("ListAlerts total=%d err=%v, want 1", alerts.TotalCount, err)
+	}
+	if alerts.Alerts[0].Severity != "critical" {
+		t.Errorf("alert severity = %q, want critical", alerts.Alerts[0].Severity)
 	}
 }

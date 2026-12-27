@@ -102,6 +102,9 @@ func main() {
 		Outbox:         outboxDispatcher,
 		Reconciliation: reconRunner,
 		Metrics:        metrics,
+		APIKeys:        cfg.APIKeys,
+		RateLimitRPS:   cfg.RateLimitRPS,
+		RateLimitBurst: cfg.RateLimitBurst,
 	})
 
 	httpSrv := &http.Server{

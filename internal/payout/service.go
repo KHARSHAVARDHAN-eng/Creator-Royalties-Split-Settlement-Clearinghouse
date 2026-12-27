@@ -322,6 +322,12 @@ func (s *Service) CreateBatch(ctx context.Context, req CreateBatchRequest) (Crea
 		if minPayout <= 0 {
 			minPayout = 1
 		}
+		// Reject explicit account_ids that do not belong to this tenant instead of silently skipping them.
+		for _, reqAcctID := range norm.AccountIDs {
+			if _, ok := byID[reqAcctID]; !ok {
+				return CreateBatchResult{}, fmt.Errorf("%w: payable account %s not found for tenant", ledger.ErrNotFound, reqAcctID)
+			}
+		}
 		for _, acct := range lockedPayables {
 			if !acct.IsActive || acct.Currency != norm.Currency || !isPayableRole(acct.Role) || acct.AccountType != "liability" {
 				continue

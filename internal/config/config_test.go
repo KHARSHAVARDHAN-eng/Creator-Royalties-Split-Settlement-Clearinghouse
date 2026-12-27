@@ -14,6 +14,9 @@ func TestLoadDefaults(t *testing.T) {
 	t.Setenv("REDIS_ADDR", "")
 	t.Setenv("DB_MAX_CONNS", "")
 	t.Setenv("DB_MIN_CONNS", "")
+	t.Setenv("API_KEYS", "")
+	t.Setenv("RATE_LIMIT_RPS", "")
+	t.Setenv("RATE_LIMIT_BURST", "")
 
 	cfg, err := Load()
 	if err != nil {
@@ -30,6 +33,32 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.HealthCheckTimeout != 2*time.Second {
 		t.Errorf("HealthCheckTimeout = %v, want 2s", cfg.HealthCheckTimeout)
+	}
+	if len(cfg.APIKeys) != 0 {
+		t.Errorf("APIKeys = %v, want empty by default", cfg.APIKeys)
+	}
+	if cfg.RateLimitRPS != 0 || cfg.RateLimitBurst != 0 {
+		t.Errorf("RateLimit = (%v, %d), want (0, 0) by default", cfg.RateLimitRPS, cfg.RateLimitBurst)
+	}
+}
+
+func TestLoadAuthAndRateLimitEnv(t *testing.T) {
+	t.Setenv("API_KEYS", " key-one , , key-two ,key-three ")
+	t.Setenv("RATE_LIMIT_RPS", "25.5")
+	t.Setenv("RATE_LIMIT_BURST", "50")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if len(cfg.APIKeys) != 3 || cfg.APIKeys[0] != "key-one" || cfg.APIKeys[1] != "key-two" || cfg.APIKeys[2] != "key-three" {
+		t.Errorf("APIKeys = %#v, want [key-one key-two key-three]", cfg.APIKeys)
+	}
+	if cfg.RateLimitRPS != 25.5 {
+		t.Errorf("RateLimitRPS = %v, want 25.5", cfg.RateLimitRPS)
+	}
+	if cfg.RateLimitBurst != 50 {
+		t.Errorf("RateLimitBurst = %d, want 50", cfg.RateLimitBurst)
 	}
 }
 
@@ -61,6 +90,18 @@ func TestLoadValidationErrors(t *testing.T) {
 		{
 			name: "non-positive outbox batch size",
 			env:  map[string]string{"OUTBOX_BATCH_SIZE": "0"},
+		},
+		{
+			name: "negative rate limit rps",
+			env:  map[string]string{"RATE_LIMIT_RPS": "-1"},
+		},
+		{
+			name: "invalid rate limit rps float",
+			env:  map[string]string{"RATE_LIMIT_RPS": "fast"},
+		},
+		{
+			name: "negative rate limit burst",
+			env:  map[string]string{"RATE_LIMIT_BURST": "-5"},
 		},
 	}
 

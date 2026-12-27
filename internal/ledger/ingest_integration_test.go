@@ -15,6 +15,7 @@ import (
 	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/db"
 	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/ledger"
 	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/migrations"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -758,6 +759,128 @@ func TestIngestConcurrentIdempotencyConflictRace(t *testing.T) {
 	}
 	if snap.Accounts[f.ClearingID].BalanceMinor != wantClearing {
 		t.Fatalf("clearing balance = %d, want %d", snap.Accounts[f.ClearingID].BalanceMinor, wantClearing)
+	}
+	assertLedgerConservation(t, pool, f.TenantID)
+}
+
+func TestIngestRecoveryAfterPGBackendTermination(t *testing.T) {
+	pool := setupPostgres(t)
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	svc := ledger.NewIngestService(pool)
+	f := newTestTenantFixture(t, pool, "pg-kill")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Open a separate connection that locks the tenant's clearing account FOR UPDATE,
+	// forcing the concurrent Ingest transaction to block mid-tx right after inserting
+	// its in_progress idempotency_keys row.
+	blockerConn, err := pgx.Connect(ctx, cfg.DatabaseURL)
+	if err != nil {
+		t.Fatalf("connect blocker pgx conn: %v", err)
+	}
+	defer func() { _ = blockerConn.Close(context.Background()) }()
+
+	blockerTx, err := blockerConn.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin blocker tx: %v", err)
+	}
+	defer func() { _ = blockerTx.Rollback(context.Background()) }()
+
+	var blockerPID int32
+	if err := blockerTx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&blockerPID); err != nil {
+		t.Fatalf("get blocker pid: %v", err)
+	}
+	var locked int
+	if err := blockerTx.QueryRow(ctx, `SELECT 1 FROM accounts WHERE id = $1 FOR UPDATE`, f.ClearingID).Scan(&locked); err != nil {
+		t.Fatalf("acquire blocker row lock: %v", err)
+	}
+
+	req := ledger.IngestRequest{
+		TenantID:         f.TenantID,
+		IdempotencyKey:   "pg-kill-retry-key",
+		ExternalEventID:  "pg-kill-retry-evt",
+		SplitRuleCode:    "default_royalty_split",
+		GrossAmountMinor: 1000,
+		Currency:         "USD",
+		Payload:          json.RawMessage(`{"chaos":"pg_terminate_backend"}`),
+	}
+
+	type ingestOutcome struct {
+		res ledger.IngestResult
+		err error
+	}
+	outcomeCh := make(chan ingestOutcome, 1)
+	go func() {
+		res, err := svc.Ingest(ctx, req)
+		outcomeCh <- ingestOutcome{res: res, err: err}
+	}()
+
+	// Wait until Postgres reports our Ingest backend blocked on blockerPID, then hard-terminate it.
+	var victimPID int32
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		err := pool.QueryRow(ctx, `
+			SELECT pid
+			FROM pg_stat_activity
+			WHERE datname = current_database()
+			  AND $1 = ANY(pg_blocking_pids(pid))
+			LIMIT 1
+		`, blockerPID).Scan(&victimPID)
+		if err == nil && victimPID > 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if victimPID == 0 {
+		t.Fatalf("timed out waiting for Ingest backend to block on blockerPID=%d", blockerPID)
+	}
+
+	var terminated bool
+	if err := pool.QueryRow(ctx, `SELECT pg_terminate_backend($1)`, victimPID).Scan(&terminated); err != nil {
+		t.Fatalf("pg_terminate_backend(%d): %v", victimPID, err)
+	}
+	if !terminated {
+		t.Fatalf("pg_terminate_backend(%d) returned false", victimPID)
+	}
+
+	out := <-outcomeCh
+	if out.err == nil {
+		t.Fatalf("expected Ingest to fail after pg_terminate_backend, got result %+v", out.res)
+	}
+
+	// Release blocker lock so retry can proceed cleanly.
+	if err := blockerTx.Rollback(ctx); err != nil {
+		t.Fatalf("rollback blocker tx: %v", err)
+	}
+
+	// Verify the terminated transaction left ZERO partial rows and ZERO leaked in_progress idempotency keys.
+	snapAfterKill := captureSnapshot(t, pool, f.TenantID)
+	if snapAfterKill.EventCount != 0 || snapAfterKill.JournalCount != 0 || snapAfterKill.PostingCount != 0 ||
+		snapAfterKill.OutboxCount != 0 || snapAfterKill.IdempotencyCount != 0 {
+		t.Fatalf("terminated tx leaked partial state: %+v", snapAfterKill)
+	}
+
+	// Retrying the exact same Idempotency-Key must now succeed cleanly with zero-sum conservation.
+	retryRes, err := svc.Ingest(ctx, req)
+	if err != nil {
+		t.Fatalf("retry Ingest after backend termination failed: %v", err)
+	}
+	if retryRes.HTTPStatus != http.StatusCreated || retryRes.Replayed {
+		t.Fatalf("retry result status=%d replayed=%v, want 201/false", retryRes.HTTPStatus, retryRes.Replayed)
+	}
+
+	snapAfterRetry := captureSnapshot(t, pool, f.TenantID)
+	if snapAfterRetry.EventCount != 1 || snapAfterRetry.JournalCount != 1 ||
+		snapAfterRetry.OutboxCount != 1 || snapAfterRetry.IdempotencyCount != 1 {
+		t.Fatalf("unexpected post-retry row counts: %+v", snapAfterRetry)
+	}
+	if snapAfterRetry.Accounts[f.ClearingID].BalanceMinor != 1000 || snapAfterRetry.Accounts[f.CreatorID].BalanceMinor != 500 {
+		t.Fatalf("unexpected post-retry balances: clearing=%d creator=%d",
+			snapAfterRetry.Accounts[f.ClearingID].BalanceMinor, snapAfterRetry.Accounts[f.CreatorID].BalanceMinor)
 	}
 	assertLedgerConservation(t, pool, f.TenantID)
 }
