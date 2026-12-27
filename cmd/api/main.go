@@ -13,6 +13,7 @@ import (
 	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/config"
 	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/db"
 	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/httpserver"
+	"github.com/KHARSHAVARDHAN-eng/Creator-Royalties-Split-Settlement-Clearinghouse/internal/ledger"
 )
 
 func main() {
@@ -57,6 +58,7 @@ func main() {
 		Logger:        logger,
 		Postgres:      db.NewPostgresHealthChecker(pgPool),
 		Redis:         db.NewRedisHealthChecker(redisClient),
+		Ingester:      ledger.NewIngestService(pgPool),
 	})
 
 	httpSrv := &http.Server{

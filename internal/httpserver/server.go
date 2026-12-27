@@ -14,13 +14,14 @@ type ctxKey string
 
 const requestIDKey ctxKey = "request_id"
 
-// Options configures the HTTP server router and health probes.
+// Options configures the HTTP server router, health probes, and domain services.
 type Options struct {
 	ServiceName   string
 	HealthTimeout time.Duration
 	Logger        *slog.Logger
 	Postgres      DependencyChecker
 	Redis         DependencyChecker
+	Ingester      EventIngester
 }
 
 // Server wraps the REST API router and middleware stack.
@@ -32,6 +33,7 @@ type Server struct {
 	healthTimeout time.Duration
 	postgres      DependencyChecker
 	redis         DependencyChecker
+	ingester      EventIngester
 }
 
 // New constructs a configured HTTP Server with registered routes and middleware.
@@ -53,6 +55,7 @@ func New(opts Options) *Server {
 		healthTimeout: opts.HealthTimeout,
 		postgres:      opts.Postgres,
 		redis:         opts.Redis,
+		ingester:      opts.Ingester,
 	}
 
 	s.registerRoutes()
@@ -67,6 +70,7 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	s.mux.HandleFunc("POST /v1/events/ingest", s.handleIngestEvent)
 }
 
 func (s *Server) requestIDMiddleware(next http.Handler) http.Handler {
