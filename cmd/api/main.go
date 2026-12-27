@@ -59,6 +59,8 @@ func main() {
 		Postgres:      db.NewPostgresHealthChecker(pgPool),
 		Redis:         db.NewRedisHealthChecker(redisClient),
 		Ingester:      ledger.NewIngestService(pgPool),
+		Reverser:      ledger.NewReversalService(pgPool),
+		Querier:       ledger.NewQueryService(pgPool),
 	})
 
 	httpSrv := &http.Server{

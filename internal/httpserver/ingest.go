@@ -68,7 +68,7 @@ func (s *Server) handleIngestEvent(w http.ResponseWriter, r *http.Request) {
 
 	result, err := s.ingester.Ingest(r.Context(), req)
 	if err != nil {
-		s.writeIngestError(w, r, err)
+		s.writeDomainError(w, r, "event_ingest_failed", err)
 		return
 	}
 
@@ -86,7 +86,7 @@ func (s *Server) handleIngestEvent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, statusCode, result.Response)
 }
 
-func (s *Server) writeIngestError(w http.ResponseWriter, r *http.Request, err error) {
+func (s *Server) writeDomainError(w http.ResponseWriter, r *http.Request, logEvent string, err error) {
 	switch {
 	case errors.Is(err, ledger.ErrInvalidRequest):
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -98,17 +98,21 @@ func (s *Server) writeIngestError(w http.ResponseWriter, r *http.Request, err er
 		writeError(w, http.StatusConflict, "idempotency_in_progress", err.Error())
 	case errors.Is(err, ledger.ErrDuplicateExternalEvent):
 		writeError(w, http.StatusConflict, "duplicate_external_event", err.Error())
+	case errors.Is(err, ledger.ErrAlreadyReversed):
+		writeError(w, http.StatusUnprocessableEntity, "already_reversed", err.Error())
+	case errors.Is(err, ledger.ErrReversalExceedsRemaining):
+		writeError(w, http.StatusUnprocessableEntity, "reversal_exceeds_remaining", err.Error())
 	case errors.Is(err, ledger.ErrInsufficientBalance):
 		writeError(w, http.StatusUnprocessableEntity, "insufficient_balance", err.Error())
 	case errors.Is(err, ledger.ErrBusinessRule):
 		writeError(w, http.StatusUnprocessableEntity, "business_rule_violation", err.Error())
 	default:
 		reqID, _ := r.Context().Value(requestIDKey).(string)
-		s.logger.Error("event_ingest_failed",
+		s.logger.Error(logEvent,
 			slog.String("request_id", reqID),
 			slog.String("error", err.Error()),
 		)
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to ingest royalty event")
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
 	}
 }
 

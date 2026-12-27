@@ -22,6 +22,8 @@ type Options struct {
 	Postgres      DependencyChecker
 	Redis         DependencyChecker
 	Ingester      EventIngester
+	Reverser      EventReverser
+	Querier       LedgerQuerier
 }
 
 // Server wraps the REST API router and middleware stack.
@@ -34,6 +36,8 @@ type Server struct {
 	postgres      DependencyChecker
 	redis         DependencyChecker
 	ingester      EventIngester
+	reverser      EventReverser
+	querier       LedgerQuerier
 }
 
 // New constructs a configured HTTP Server with registered routes and middleware.
@@ -56,6 +60,8 @@ func New(opts Options) *Server {
 		postgres:      opts.Postgres,
 		redis:         opts.Redis,
 		ingester:      opts.Ingester,
+		reverser:      opts.Reverser,
+		querier:       opts.Querier,
 	}
 
 	s.registerRoutes()
@@ -71,6 +77,12 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("POST /v1/events/ingest", s.handleIngestEvent)
+	s.mux.HandleFunc("POST /v1/events/reverse", s.handleReverseEvent)
+	s.mux.HandleFunc("GET /v1/accounts", s.handleListAccounts)
+	s.mux.HandleFunc("GET /v1/accounts/{account_id}/balance", s.handleGetAccountBalance)
+	s.mux.HandleFunc("GET /v1/accounts/{account_id}/statement", s.handleGetAccountStatement)
+	s.mux.HandleFunc("GET /v1/journal-entries", s.handleListJournalEntries)
+	s.mux.HandleFunc("GET /v1/journal-entries/{entry_id}", s.handleGetJournalEntry)
 }
 
 func (s *Server) requestIDMiddleware(next http.Handler) http.Handler {
